@@ -116,9 +116,26 @@ namespace SideButtonsToRCtrl
         [DllImport("user32.dll")]
         private static extern uint MapVirtualKey(uint uCode, uint uMapType);
 
+        private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        private const uint EVENT_OBJECT_SHOW = 0x8002;
+        private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        private const int OBJID_WINDOW = 0;
+
+        private delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
         private readonly SynchronizationContext uiSync;
         private readonly LowLevelMouseProc hookProc;
         private IntPtr hookId = IntPtr.Zero;
+        private readonly WinEventDelegate winEventProc;
+        private IntPtr fgEventHook = IntPtr.Zero;
+        private IntPtr showEventHook = IntPtr.Zero;
+        private int lastPromoteTick = 0;
 
         private AppConfig config;
         private List<MappingRule> activeRules = new List<MappingRule>();
@@ -191,7 +208,9 @@ namespace SideButtonsToRCtrl
 
             UpdateConfig(initialConfig);
             hookProc = HookCallback;
+            winEventProc = OnWinEvent;
             InstallHook();
+            InstallWinEventHooks();
         }
 
         public void UpdateConfig(AppConfig newConfig)
@@ -220,9 +239,38 @@ namespace SideButtonsToRCtrl
             }
         }
 
+        private void InstallWinEventHooks()
+        {
+            try
+            {
+                if (fgEventHook == IntPtr.Zero)
+                    fgEventHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+                if (showEventHook == IntPtr.Zero)
+                    showEventHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, IntPtr.Zero, winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+            }
+            catch { }
+        }
+
+        private void UninstallWinEventHooks()
+        {
+            if (fgEventHook != IntPtr.Zero) { UnhookWinEvent(fgEventHook); fgEventHook = IntPtr.Zero; }
+            if (showEventHook != IntPtr.Zero) { UnhookWinEvent(showEventHook); showEventHook = IntPtr.Zero; }
+        }
+
+        private void OnWinEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            if (idObject != OBJID_WINDOW || hwnd == IntPtr.Zero) return;
+            if (!enabled || suspendedForRecording || trackedDown.Count > 0) return;
+
+            int now = Environment.TickCount;
+            if (unchecked(now - lastPromoteTick) < 120) return;
+            PromoteHookToFront();
+        }
+
         private void PromoteHookToFront()
         {
             if (suspendedForRecording) return;
+            lastPromoteTick = Environment.TickCount;
             IntPtr oldHook = hookId;
             try
             {
@@ -242,11 +290,10 @@ namespace SideButtonsToRCtrl
 
         private void ScheduleHookPromotion()
         {
-            // Re-promote at +150ms, +450ms, +900ms after firing a key so we stay ahead of
-            // dynamic WH_MOUSE_LL hooks installed by voice input popups (e.g. WeType / DoubaoIME)
+            // Re-promote at +50ms, +200ms, +500ms, +1200ms after firing a key
             promoteStep = 0;
             promoteHookTimer.Stop();
-            promoteHookTimer.Interval = 150;
+            promoteHookTimer.Interval = 50;
             promoteHookTimer.Start();
         }
 
@@ -257,12 +304,17 @@ namespace SideButtonsToRCtrl
             promoteStep++;
             if (promoteStep == 1)
             {
-                promoteHookTimer.Interval = 300; // +450ms total
+                promoteHookTimer.Interval = 150; // +200ms total
                 promoteHookTimer.Start();
             }
             else if (promoteStep == 2)
             {
-                promoteHookTimer.Interval = 450; // +900ms total
+                promoteHookTimer.Interval = 300; // +500ms total
+                promoteHookTimer.Start();
+            }
+            else if (promoteStep == 3)
+            {
+                promoteHookTimer.Interval = 700; // +1200ms total
                 promoteHookTimer.Start();
             }
         }
@@ -779,6 +831,7 @@ namespace SideButtonsToRCtrl
 
         public void Dispose()
         {
+            UninstallWinEventHooks();
             ResetAndRelease();
             promoteHookTimer.Stop();
             promoteHookTimer.Dispose();

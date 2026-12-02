@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -15,9 +16,37 @@ namespace SideButtonsToRCtrl
     {
         private const string AppName = "SideButtonsToRCtrl";
         private const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private static Mutex appMutex;
 
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
+
+        public static bool IsRunAsAdmin()
+        {
+            try
+            {
+                using (var id = WindowsIdentity.GetCurrent())
+                {
+                    var principal = new WindowsPrincipal(id);
+                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch { return false; }
+        }
+
+        public static void ReleaseSingleInstanceMutex()
+        {
+            try
+            {
+                if (appMutex != null)
+                {
+                    appMutex.ReleaseMutex();
+                    appMutex.Dispose();
+                    appMutex = null;
+                }
+            }
+            catch { }
+        }
 
         [STAThread]
         static void Main(string[] args)
@@ -29,18 +58,23 @@ namespace SideButtonsToRCtrl
                 bool openSettings = args != null && args.Any(a => string.Equals(a, "--settings", StringComparison.OrdinalIgnoreCase));
 
                 bool createdNew;
-                using (var mutex = new Mutex(true, "Local\\" + AppName + "_Mutex", out createdNew))
+                appMutex = new Mutex(true, "Local\\" + AppName + "_Mutex", out createdNew);
+                if (!createdNew)
                 {
-                    if (!createdNew)
-                    {
-                        MessageBox.Show("鼠标按键映射已经在运行中，请双击右下角托盘图标打开设置。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                        return;
-                    }
+                    MessageBox.Show("鼠标按键映射已经在运行中，请双击右下角托盘图标打开设置。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
 
+                try
+                {
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
                     Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
                     Application.Run(new TrayAppContext(openSettings));
+                }
+                finally
+                {
+                    ReleaseSingleInstanceMutex();
                 }
             }
             catch (Exception ex)
@@ -100,6 +134,7 @@ namespace SideButtonsToRCtrl
         private AppConfig config;
         private SettingsForm settingsForm;
         private bool visualActive = false;
+        private bool isClosing = false;
 
         public TrayAppContext(bool openSettingsOnStart)
         {
@@ -114,6 +149,7 @@ namespace SideButtonsToRCtrl
             pulseTimer = new System.Windows.Forms.Timer { Interval = 650 };
             pulseTimer.Tick += (s, e) =>
             {
+                if (isClosing) return;
                 pulseTimer.Stop();
                 if (!engine.IsHolding && !engine.IsCharging)
                 {
@@ -139,6 +175,7 @@ namespace SideButtonsToRCtrl
             };
             enabledItem.CheckedChanged += (s, e) =>
             {
+                if (isClosing) return;
                 engine.Enabled = enabledItem.Checked;
                 if (!engine.Enabled)
                 {
@@ -156,6 +193,7 @@ namespace SideButtonsToRCtrl
             };
             autoStartItem.CheckedChanged += (s, e) =>
             {
+                if (isClosing) return;
                 try { Program.SetAutoStart(autoStartItem.Checked); }
                 catch (Exception ex) { MessageBox.Show("设置开机自启失败：" + ex.Message, "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
             };
@@ -166,6 +204,12 @@ namespace SideButtonsToRCtrl
                 try { Process.Start("explorer.exe", "/select,\"" + Application.ExecutablePath + "\""); } catch { }
             };
 
+            var adminItem = new ToolStripMenuItem(Program.IsRunAsAdmin() ? "当前已是管理员权限" : "以管理员身份重启")
+            {
+                Enabled = !Program.IsRunAsAdmin()
+            };
+            adminItem.Click += (s, e) => RestartAsAdmin();
+
             var exitItem = new ToolStripMenuItem("退出");
             exitItem.Click += (s, e) => ExitApp();
 
@@ -174,6 +218,7 @@ namespace SideButtonsToRCtrl
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(enabledItem);
             menu.Items.Add(autoStartItem);
+            menu.Items.Add(adminItem);
             menu.Items.Add(openFolderItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(exitItem);
@@ -195,8 +240,31 @@ namespace SideButtonsToRCtrl
             }
         }
 
+        private void RestartAsAdmin()
+        {
+            try
+            {
+                Cleanup();
+                Program.ReleaseSingleInstanceMutex();
+                var psi = new ProcessStartInfo
+                {
+                    FileName = Application.ExecutablePath,
+                    UseShellExecute = true,
+                    Verb = "runas"
+                };
+                Process.Start(psi);
+                ExitThread();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("以管理员身份启动取消或失败：" + ex.Message, "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                ExitThread();
+            }
+        }
+
         private void OnOverlayUpdated(OverlayStage stage, string keyLabel, double elapsedSec, double thresholdSec)
         {
+            if (isClosing) return;
             pulseTimer.Stop();
 
             if (stage == OverlayStage.Hidden)
@@ -223,7 +291,7 @@ namespace SideButtonsToRCtrl
 
         private void UpdateSettingsLiveStatus(OverlayStage stage, string keyLabel, double elapsedSec, double thresholdSec)
         {
-            if (settingsForm == null || settingsForm.IsDisposed) return;
+            if (isClosing || settingsForm == null || settingsForm.IsDisposed) return;
             if (stage == OverlayStage.Charging)
             {
                 double remain = Math.Max(0.0, thresholdSec - elapsedSec);
@@ -245,6 +313,7 @@ namespace SideButtonsToRCtrl
 
         private void OpenSettings()
         {
+            if (isClosing) return;
             if (settingsForm != null && !settingsForm.IsDisposed)
             {
                 settingsForm.WindowState = FormWindowState.Normal;
@@ -254,6 +323,7 @@ namespace SideButtonsToRCtrl
             }
 
             settingsForm = new SettingsForm(config, Program.IsAutoStartEnabled(), engine, ApplyNewConfig);
+            if (Program.IsRunAsAdmin()) settingsForm.Text = "鼠标按键映射 [管理员]";
             settingsForm.FormClosed += (s, e) => { settingsForm = null; };
             settingsForm.Show();
             settingsForm.Activate();
@@ -261,6 +331,7 @@ namespace SideButtonsToRCtrl
 
         private void ApplyNewConfig(AppConfig newCfg, bool autoStart)
         {
+            if (isClosing) return;
             config = newCfg.Clone();
             try { config.Save(); } catch { }
             engine.UpdateConfig(config);
@@ -278,26 +349,31 @@ namespace SideButtonsToRCtrl
 
         private void UpdateTrayVisual()
         {
-            if (trayIcon == null) return;
-            int activeCount = config.Rules.Count(r => r.IsActive);
-            string status;
-            if (!engine.Enabled)
+            if (isClosing || trayIcon == null) return;
+            try
             {
-                trayIcon.Icon = iconPaused;
-                status = "已暂停";
+                int activeCount = config.Rules.Count(r => r.IsActive);
+                string status;
+                if (!engine.Enabled)
+                {
+                    trayIcon.Icon = iconPaused;
+                    status = "已暂停";
+                }
+                else if (visualActive)
+                {
+                    trayIcon.Icon = iconActive;
+                    status = "触发中";
+                }
+                else
+                {
+                    trayIcon.Icon = iconIdle;
+                    status = activeCount + " 条映射生效中";
+                }
+                string prefix = Program.IsRunAsAdmin() ? "鼠标按键映射[管理员]" : "鼠标按键映射";
+                string tip = prefix + " (" + status + ")";
+                trayIcon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
             }
-            else if (visualActive)
-            {
-                trayIcon.Icon = iconActive;
-                status = "触发中";
-            }
-            else
-            {
-                trayIcon.Icon = iconIdle;
-                status = activeCount + " 条映射生效中";
-            }
-            string tip = "鼠标按键映射 (" + status + ")";
-            trayIcon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+            catch { }
         }
 
         private static Icon CreateDotIcon(Color color)
@@ -332,13 +408,15 @@ namespace SideButtonsToRCtrl
 
         private void Cleanup()
         {
-            try { pulseTimer.Stop(); } catch { }
+            if (isClosing) return;
+            isClosing = true;
+            try { engine.OverlayUpdated -= OnOverlayUpdated; } catch { }
+            try { pulseTimer.Stop(); pulseTimer.Dispose(); } catch { }
             try { engine.Dispose(); } catch { }
             try { overlay.HideStatus(); overlay.Dispose(); } catch { }
             if (trayIcon != null)
             {
-                trayIcon.Visible = false;
-                trayIcon.Dispose();
+                try { trayIcon.Visible = false; trayIcon.Dispose(); } catch { }
             }
         }
     }
