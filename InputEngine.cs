@@ -138,6 +138,9 @@ namespace SideButtonsToRCtrl
 
         // Live 25ms tick timer + Stopwatches for accurate long-press & live hold display
         private readonly System.Windows.Forms.Timer liveTickTimer;
+        // Zero-gap hook re-promotion timer (keeps our WH_MOUSE_LL ahead of dynamic IME hooks)
+        private readonly System.Windows.Forms.Timer promoteHookTimer;
+        private int promoteStep = 0;
         private MouseBtn? pendingLongBtn = null;
         private MappingRule pendingLongRule = null;
         private readonly Stopwatch activeWatch = new Stopwatch();
@@ -183,6 +186,9 @@ namespace SideButtonsToRCtrl
             liveTickTimer = new System.Windows.Forms.Timer { Interval = 25 };
             liveTickTimer.Tick += OnLiveTick;
 
+            promoteHookTimer = new System.Windows.Forms.Timer { Interval = 150 };
+            promoteHookTimer.Tick += OnPromoteHookTick;
+
             UpdateConfig(initialConfig);
             hookProc = HookCallback;
             InstallHook();
@@ -211,6 +217,53 @@ namespace SideButtonsToRCtrl
             {
                 UnhookWindowsHookEx(hookId);
                 hookId = IntPtr.Zero;
+            }
+        }
+
+        private void PromoteHookToFront()
+        {
+            if (suspendedForRecording) return;
+            IntPtr oldHook = hookId;
+            try
+            {
+                using (var curProcess = Process.GetCurrentProcess())
+                using (var curModule = curProcess.MainModule)
+                {
+                    IntPtr newHook = SetWindowsHookEx(WH_MOUSE_LL, hookProc, GetModuleHandle(curModule.ModuleName), 0);
+                    if (newHook != IntPtr.Zero)
+                    {
+                        hookId = newHook;
+                        if (oldHook != IntPtr.Zero) UnhookWindowsHookEx(oldHook);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void ScheduleHookPromotion()
+        {
+            // Re-promote at +150ms, +450ms, +900ms after firing a key so we stay ahead of
+            // dynamic WH_MOUSE_LL hooks installed by voice input popups (e.g. WeType / DoubaoIME)
+            promoteStep = 0;
+            promoteHookTimer.Stop();
+            promoteHookTimer.Interval = 150;
+            promoteHookTimer.Start();
+        }
+
+        private void OnPromoteHookTick(object sender, EventArgs e)
+        {
+            promoteHookTimer.Stop();
+            PromoteHookToFront();
+            promoteStep++;
+            if (promoteStep == 1)
+            {
+                promoteHookTimer.Interval = 300; // +450ms total
+                promoteHookTimer.Start();
+            }
+            else if (promoteStep == 2)
+            {
+                promoteHookTimer.Interval = 450; // +900ms total
+                promoteHookTimer.Start();
             }
         }
 
@@ -383,6 +436,7 @@ namespace SideButtonsToRCtrl
                 if (!activeWatch.IsRunning) activeWatch.Restart();
                 liveTickTimer.Start();
                 EmitOverlay(OverlayStage.Holding, label, activeWatch.ElapsedMilliseconds / 1000.0, 0);
+                uiSync.Post(_ => ScheduleHookPromotion(), null);
             }
             else
             {
@@ -398,6 +452,7 @@ namespace SideButtonsToRCtrl
             string label = KeyHelper.FormatKeys(copy);
             EmitOverlay(OverlayStage.Triggered, label, elapsedSec, 0);
             SendTapWithDuration(copy, TapHoldDurationMs);
+            uiSync.Post(_ => ScheduleHookPromotion(), null);
         }
 
         private void SendTapWithDuration(ushort[] keys, int durationMs)
@@ -582,6 +637,11 @@ namespace SideButtonsToRCtrl
                     {
                         if (!trackedDown.Contains(btn))
                         {
+                            // Orphan UP for a mapped button indicates another hook intercepted its DOWN; self-heal hook order
+                            if (ShouldSwallowDown(btn))
+                            {
+                                uiSync.Post(_ => PromoteHookToFront(), null);
+                            }
                             return CallNextHookEx(hookId, nCode, wParam, lParam);
                         }
 
@@ -720,6 +780,8 @@ namespace SideButtonsToRCtrl
         public void Dispose()
         {
             ResetAndRelease();
+            promoteHookTimer.Stop();
+            promoteHookTimer.Dispose();
             pendingDblTimer.Dispose();
             liveTickTimer.Dispose();
             UninstallHook();

@@ -22,9 +22,17 @@ namespace SideButtonsToRCtrl
         private const int WS_EX_TRANSPARENT = 0x00000020;
         private const int SW_SHOWNOACTIVATE = 4;
         private const int SW_HIDE = 0;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_SHOWWINDOW = 0x0040;
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
         [DllImport("user32.dll")]
         private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
         private OverlayStage stage = OverlayStage.Hidden;
         private string displayText = "";
@@ -119,6 +127,7 @@ namespace SideButtonsToRCtrl
             {
                 PositionWindow();
                 ShowWindow(Handle, SW_SHOWNOACTIVATE);
+                SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 isShown = true;
             }
             Invalidate();
