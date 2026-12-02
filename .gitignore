@@ -1,0 +1,9 @@
+# Build outputs
+*.exe
+*.pdb
+bin/
+obj/
+
+# Local runtime config & logs
+settings.ini
+error.log
