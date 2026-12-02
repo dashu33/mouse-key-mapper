@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -28,6 +29,8 @@ namespace SideButtonsToRCtrl
     {
         public bool Enabled { get; set; }
         public MouseBtn[] Trigger { get; set; }
+        public int ClickCount { get; set; } // 1 = 单按/组合/长按, 2 = 双击
+        public int HoldMs { get; set; }     // 0 = 非长按, >=500 = 长按阈值(ms)
         public ushort[] TargetKeys { get; set; }
         public ActionMode Action { get; set; }
 
@@ -35,6 +38,8 @@ namespace SideButtonsToRCtrl
         {
             Enabled = true;
             Trigger = new MouseBtn[0];
+            ClickCount = 1;
+            HoldMs = 0;
             TargetKeys = new ushort[0];
             Action = ActionMode.Hold;
         }
@@ -54,12 +59,24 @@ namespace SideButtonsToRCtrl
             get { return Trigger != null && Trigger.Any(b => b == MouseBtn.WheelUp || b == MouseBtn.WheelDown); }
         }
 
+        public bool IsDoubleClick
+        {
+            get { return Trigger != null && Trigger.Length == 1 && ClickCount == 2 && HoldMs == 0 && !HasWheel; }
+        }
+
+        public bool IsLongPress
+        {
+            get { return Trigger != null && Trigger.Length == 1 && HoldMs > 0 && !HasWheel; }
+        }
+
         public MappingRule Clone()
         {
             return new MappingRule
             {
                 Enabled = Enabled,
                 Trigger = Trigger != null ? (MouseBtn[])Trigger.Clone() : new MouseBtn[0],
+                ClickCount = ClickCount == 2 ? 2 : 1,
+                HoldMs = HoldMs > 0 ? HoldMs : 0,
                 TargetKeys = TargetKeys != null ? (ushort[])TargetKeys.Clone() : new ushort[0],
                 Action = Action
             };
@@ -82,6 +99,8 @@ namespace SideButtonsToRCtrl
             {
                 Enabled = true,
                 Trigger = new[] { MouseBtn.X1, MouseBtn.X2 },
+                ClickCount = 1,
+                HoldMs = 0,
                 TargetKeys = new ushort[] { 0xA3 },
                 Action = ActionMode.Hold
             });
@@ -120,7 +139,6 @@ namespace SideButtonsToRCtrl
 
                 if (!hasV2Rules)
                 {
-                    // Migrate gently from v1 settings if present
                     foreach (var raw in lines)
                     {
                         var line = raw.Trim();
@@ -138,7 +156,6 @@ namespace SideButtonsToRCtrl
                     return cfg;
                 }
 
-                // Reset rules and parse Rule1..Rule5
                 var parsedRules = new MappingRule[RuleCount];
                 for (int i = 0; i < RuleCount; i++) parsedRules[i] = new MappingRule { Enabled = true };
 
@@ -161,7 +178,7 @@ namespace SideButtonsToRCtrl
                         int idx;
                         if (int.TryParse(k.Substring(4), out idx) && idx >= 1 && idx <= RuleCount)
                         {
-                            // Format: enabled|X1,X2|163|Hold
+                            // Format: enabled|X1,X2|163|Hold|clickCount|holdMs
                             var parts = v.Split('|');
                             if (parts.Length >= 4)
                             {
@@ -172,6 +189,20 @@ namespace SideButtonsToRCtrl
                                 rule.TargetKeys = ParseUshorts(parts[2]);
                                 ActionMode am;
                                 rule.Action = Enum.TryParse(parts[3], true, out am) ? am : ActionMode.Hold;
+
+                                int cc = 1;
+                                if (parts.Length >= 5 && int.TryParse(parts[4].Trim(), out cc) && cc == 2 && rule.Trigger.Length == 1)
+                                    rule.ClickCount = 2;
+                                else
+                                    rule.ClickCount = 1;
+
+                                int hm = 0;
+                                if (parts.Length >= 6 && int.TryParse(parts[5].Trim(), out hm) && hm >= 300 && rule.Trigger.Length == 1)
+                                {
+                                    rule.HoldMs = hm;
+                                    rule.ClickCount = 1;
+                                }
+
                                 parsedRules[idx - 1] = rule;
                             }
                         }
@@ -190,7 +221,7 @@ namespace SideButtonsToRCtrl
         {
             var lines = new List<string>
             {
-                "# MouseKeyMapper v2 Settings",
+                "# MouseKeyMapper Settings",
                 "ShowOverlay=" + ShowOverlay
             };
             for (int i = 0; i < Rules.Count; i++)
@@ -198,7 +229,9 @@ namespace SideButtonsToRCtrl
                 var r = Rules[i];
                 string trig = string.Join(",", (r.Trigger ?? new MouseBtn[0]).Select(b => b.ToString()));
                 string keys = string.Join(",", (r.TargetKeys ?? new ushort[0]).Select(k => k.ToString()));
-                lines.Add(string.Format("Rule{0}={1}|{2}|{3}|{4}", i + 1, r.Enabled, trig, keys, r.Action));
+                int cc = r.IsDoubleClick ? 2 : 1;
+                int hm = r.IsLongPress ? r.HoldMs : 0;
+                lines.Add(string.Format("Rule{0}={1}|{2}|{3}|{4}|{5}|{6}", i + 1, r.Enabled, trig, keys, r.Action, cc, hm));
             }
             File.WriteAllLines(ConfigPath, lines, Encoding.UTF8);
         }
@@ -232,7 +265,6 @@ namespace SideButtonsToRCtrl
             var list = btns.Distinct().Take(2).ToList();
             if (list.Count == 2)
             {
-                // Put Left or Wheel second so non-Left button leads the chord
                 if (list[0] == MouseBtn.Left || list[0] == MouseBtn.WheelUp || list[0] == MouseBtn.WheelDown)
                 {
                     var tmp = list[0];
@@ -263,10 +295,21 @@ namespace SideButtonsToRCtrl
             }
         }
 
-        public static string FormatMouseButtons(MouseBtn[] btns)
+        public static string FormatSeconds(int ms)
+        {
+            double sec = ms / 1000.0;
+            return sec.ToString("0.#", CultureInfo.InvariantCulture) + "s";
+        }
+
+        public static string FormatMouseTrigger(MouseBtn[] btns, int clickCount, int holdMs)
         {
             if (btns == null || btns.Length == 0) return "点击按鼠标录入";
-            return string.Join(" + ", btns.Select(FormatMouseBtn));
+            string baseStr = string.Join(" + ", btns.Select(FormatMouseBtn));
+            if (btns.Length == 1 && holdMs > 0)
+                return "长按 " + baseStr + " (" + FormatSeconds(holdMs) + ")";
+            if (btns.Length == 1 && clickCount == 2)
+                return baseStr + " ×2";
+            return baseStr;
         }
 
         public static bool IsModifierVk(ushort vk)

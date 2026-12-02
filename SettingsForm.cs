@@ -29,6 +29,9 @@ namespace SideButtonsToRCtrl
         private const int XBUTTON1 = 0x0001;
         private const int XBUTTON2 = 0x0002;
 
+        private const int RecDoubleClickWaitMs = 360;
+        private const int RecLongPressMinMs = 450;
+
         private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential)]
@@ -96,6 +99,11 @@ namespace SideButtonsToRCtrl
         private readonly List<ushort> recKbMods = new List<ushort>();
         private readonly HashSet<MouseBtn> recMouseDown = new HashSet<MouseBtn>();
         private readonly List<MouseBtn> recMouseCaptured = new List<MouseBtn>();
+        private readonly Stopwatch recHoldWatch = new Stopwatch();
+        private readonly System.Windows.Forms.Timer recHoldUiTimer;
+        private readonly System.Windows.Forms.Timer recDoubleWaitTimer;
+        private MouseBtn? recWaitingSecondBtn = null;
+        private bool recConfirmedDouble = false;
 
         private static readonly Color BgWindow = Color.FromArgb(247, 248, 250);
         private static readonly Color BgCell = Color.White;
@@ -111,6 +119,12 @@ namespace SideButtonsToRCtrl
             engine = inputEngine;
             onApply = applyCallback;
 
+            recHoldUiTimer = new System.Windows.Forms.Timer { Interval = 50 };
+            recHoldUiTimer.Tick += OnRecHoldUiTick;
+
+            recDoubleWaitTimer = new System.Windows.Forms.Timer { Interval = RecDoubleClickWaitMs };
+            recDoubleWaitTimer.Tick += OnRecDoubleWaitTimeout;
+
             Text = "鼠标按键映射";
             Font = new Font("Microsoft YaHei UI", 9.5f);
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -119,7 +133,7 @@ namespace SideButtonsToRCtrl
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Font;
             BackColor = BgWindow;
-            ClientSize = new Size(612, 304);
+            ClientSize = new Size(632, 304);
 
             BuildUI(autoStartEnabled);
             RefreshAllRows();
@@ -127,14 +141,13 @@ namespace SideButtonsToRCtrl
 
         private void BuildUI(bool autoStartEnabled)
         {
-            // Column header
             var hdrFont = new Font("Microsoft YaHei UI", 8.5f);
             var hdrColor = Color.FromArgb(110, 118, 128);
 
             Controls.Add(new Label { Text = "映射", Font = hdrFont, ForeColor = hdrColor, Location = new Point(42, 14), AutoSize = true });
-            Controls.Add(new Label { Text = "鼠标按键（点格子后按鼠标）", Font = hdrFont, ForeColor = hdrColor, Location = new Point(98, 14), AutoSize = true });
-            Controls.Add(new Label { Text = "键盘按键（点格子后按键盘）", Font = hdrFont, ForeColor = hdrColor, Location = new Point(304, 14), AutoSize = true });
-            Controls.Add(new Label { Text = "模式", Font = hdrFont, ForeColor = hdrColor, Location = new Point(502, 14), AutoSize = true });
+            Controls.Add(new Label { Text = "鼠标按键（单按 / 双击 / 长按 / 双键）", Font = hdrFont, ForeColor = hdrColor, Location = new Point(98, 14), AutoSize = true });
+            Controls.Add(new Label { Text = "键盘按键（点击后直接按键盘）", Font = hdrFont, ForeColor = hdrColor, Location = new Point(324, 14), AutoSize = true });
+            Controls.Add(new Label { Text = "模式", Font = hdrFont, ForeColor = hdrColor, Location = new Point(522, 14), AutoSize = true });
 
             int y = 38;
             int rowStep = 40;
@@ -165,7 +178,7 @@ namespace SideButtonsToRCtrl
                     ForeColor = Color.FromArgb(65, 72, 82)
                 });
 
-                rc.BtnMouse = CreateCaptureButton(new Point(98, y), new Size(176, 30));
+                rc.BtnMouse = CreateCaptureButton(new Point(98, y), new Size(196, 30));
                 rc.BtnMouse.MouseUp += (s, e) =>
                 {
                     if (e.Button != MouseButtons.Left) return;
@@ -177,13 +190,13 @@ namespace SideButtonsToRCtrl
                 Controls.Add(new Label
                 {
                     Text = "→",
-                    Location = new Point(278, y + 5),
+                    Location = new Point(298, y + 5),
                     Size = new Size(22, 20),
                     TextAlign = ContentAlignment.MiddleCenter,
                     ForeColor = Color.FromArgb(130, 138, 148)
                 });
 
-                rc.BtnKey = CreateCaptureButton(new Point(304, y), new Size(186, 30));
+                rc.BtnKey = CreateCaptureButton(new Point(324, y), new Size(186, 30));
                 rc.BtnKey.Click += (s, e) =>
                 {
                     if (recRowIndex == rowIdx && !recIsMouse) StopRecording(false);
@@ -193,7 +206,7 @@ namespace SideButtonsToRCtrl
 
                 rc.CmbMode = new ComboBox
                 {
-                    Location = new Point(498, y + 2),
+                    Location = new Point(518, y + 2),
                     Width = 62,
                     DropDownStyle = ComboBoxStyle.DropDownList
                 };
@@ -209,7 +222,7 @@ namespace SideButtonsToRCtrl
                 rc.BtnClear = new Button
                 {
                     Text = "×",
-                    Location = new Point(566, y + 1),
+                    Location = new Point(586, y + 1),
                     Size = new Size(28, 28),
                     FlatStyle = FlatStyle.Flat,
                     BackColor = Color.White,
@@ -221,6 +234,8 @@ namespace SideButtonsToRCtrl
                 {
                     StopRecording(false);
                     config.Rules[rowIdx].Trigger = new MouseBtn[0];
+                    config.Rules[rowIdx].ClickCount = 1;
+                    config.Rules[rowIdx].HoldMs = 0;
                     config.Rules[rowIdx].TargetKeys = new ushort[0];
                     RefreshRow(rowIdx);
                     SaveAndApply("已清空映射 " + (rowIdx + 1));
@@ -231,12 +246,11 @@ namespace SideButtonsToRCtrl
                 y += rowStep;
             }
 
-            // Thin divider
             Controls.Add(new Label
             {
                 BorderStyle = BorderStyle.Fixed3D,
                 Location = new Point(18, y + 4),
-                Size = new Size(576, 2)
+                Size = new Size(596, 2)
             });
 
             int bottomY = y + 16;
@@ -283,9 +297,9 @@ namespace SideButtonsToRCtrl
 
             lblStatus = new Label
             {
-                Text = "点击任意格子直接按键录入 · 改完自动保存",
+                Text = "点击格子直接按鼠标/键盘录入 · 自动保存",
                 Location = new Point(284, bottomY + 3),
-                Size = new Size(310, 22),
+                Size = new Size(330, 22),
                 TextAlign = ContentAlignment.MiddleRight,
                 ForeColor = Color.FromArgb(100, 110, 122),
                 Font = new Font("Microsoft YaHei UI", 8.5f)
@@ -321,7 +335,7 @@ namespace SideButtonsToRCtrl
             var rc = rows[i];
 
             bool hasTrigger = r.Trigger != null && r.Trigger.Length > 0;
-            rc.BtnMouse.Text = KeyHelper.FormatMouseButtons(r.Trigger);
+            rc.BtnMouse.Text = KeyHelper.FormatMouseTrigger(r.Trigger, r.ClickCount, r.HoldMs);
             rc.BtnMouse.ForeColor = hasTrigger ? TextNormal : TextPlaceholder;
             rc.BtnMouse.BackColor = BgCell;
             rc.BtnMouse.FlatAppearance.BorderColor = BorderNormal;
@@ -331,6 +345,11 @@ namespace SideButtonsToRCtrl
             rc.BtnKey.ForeColor = hasKey ? TextNormal : TextPlaceholder;
             rc.BtnKey.BackColor = BgCell;
             rc.BtnKey.FlatAppearance.BorderColor = BorderNormal;
+
+            if (rc.CmbMode.SelectedIndex != (int)r.Action)
+            {
+                rc.CmbMode.SelectedIndex = (int)r.Action;
+            }
         }
 
         public void SetLiveStatus(string text, bool active)
@@ -347,6 +366,15 @@ namespace SideButtonsToRCtrl
             lblStatus.ForeColor = Color.FromArgb(46, 134, 222);
         }
 
+        private static int SnapHoldMs(long elapsedMs)
+        {
+            if (elapsedMs < RecLongPressMinMs) return 0;
+            if (elapsedMs < 900) return 500;
+            if (elapsedMs < 1400) return 1000;
+            if (elapsedMs < 1900) return 1500;
+            return 2000;
+        }
+
         // ==================== MOUSE RECORDING ====================
 
         private void StartMouseRecording(int rowIdx)
@@ -356,18 +384,47 @@ namespace SideButtonsToRCtrl
             recIsMouse = true;
             recMouseDown.Clear();
             recMouseCaptured.Clear();
+            recWaitingSecondBtn = null;
+            recConfirmedDouble = false;
+            recHoldWatch.Reset();
             engine.SuspendedForRecording = true;
 
             var btn = rows[rowIdx].BtnMouse;
-            btn.Text = "请按鼠标键... (可同时按两键)";
+            btn.Text = "请按鼠标键... (单按/双击/长按/双键)";
             btn.BackColor = BgRecording;
             btn.ForeColor = Color.FromArgb(160, 90, 0);
             btn.FlatAppearance.BorderColor = BorderRecording;
 
-            lblStatus.Text = "直接按下要触发的鼠标键（1~2个），按 Esc 取消";
+            lblStatus.Text = "按一下=单按 | 连按两下=双击 | 按住≥0.5s=长按 | 同按两键=组合";
             lblStatus.ForeColor = Color.FromArgb(180, 100, 0);
 
             InstallRecordingHooks(true, true);
+        }
+
+        private void OnRecHoldUiTick(object sender, EventArgs e)
+        {
+            if (recRowIndex < 0 || !recIsMouse || recMouseCaptured.Count != 1 || recConfirmedDouble)
+            {
+                recHoldUiTimer.Stop();
+                return;
+            }
+            MouseBtn b = recMouseCaptured[0];
+            if (b == MouseBtn.Left) return;
+
+            int snapped = SnapHoldMs(recHoldWatch.ElapsedMilliseconds);
+            if (snapped > 0)
+            {
+                rows[recRowIndex].BtnMouse.Text = KeyHelper.FormatMouseTrigger(new[] { b }, 1, snapped) + " ...";
+            }
+        }
+
+        private void OnRecDoubleWaitTimeout(object sender, EventArgs e)
+        {
+            recDoubleWaitTimer.Stop();
+            if (recRowIndex < 0 || !recIsMouse || !recWaitingSecondBtn.HasValue) return;
+            int targetRow = recRowIndex;
+            MouseBtn b = recWaitingSecondBtn.Value;
+            CommitMouseRecording(targetRow, new[] { b }, 1, 0);
         }
 
         private IntPtr MouseRecCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -388,12 +445,14 @@ namespace SideButtonsToRCtrl
                         short delta = (short)((info.mouseData >> 16) & 0xFFFF);
                         if (delta != 0)
                         {
+                            recDoubleWaitTimer.Stop();
+                            recHoldUiTimer.Stop();
                             MouseBtn wb = delta > 0 ? MouseBtn.WheelUp : MouseBtn.WheelDown;
                             if (!recMouseCaptured.Contains(wb) && recMouseCaptured.Count < 2)
                                 recMouseCaptured.Add(wb);
                             var committed = KeyHelper.NormalizeMouseButtons(recMouseCaptured);
                             int targetRow = recRowIndex;
-                            BeginInvoke((Action)(() => CommitMouseRecording(targetRow, committed)));
+                            BeginInvoke((Action)(() => CommitMouseRecording(targetRow, committed, 1, 0)));
                         }
                         return (IntPtr)1;
                     }
@@ -404,11 +463,52 @@ namespace SideButtonsToRCtrl
                     {
                         if (isDown)
                         {
+                            // Case 1: Waiting for possible 2nd click of a double-click
+                            if (recWaitingSecondBtn.HasValue)
+                            {
+                                recDoubleWaitTimer.Stop();
+                                if (recWaitingSecondBtn.Value == btn)
+                                {
+                                    recWaitingSecondBtn = null;
+                                    recConfirmedDouble = true;
+                                    recMouseDown.Add(btn);
+                                    int targetRow = recRowIndex;
+                                    string txt = KeyHelper.FormatMouseTrigger(new[] { btn }, 2, 0);
+                                    BeginInvoke((Action)(() =>
+                                    {
+                                        if (recRowIndex == targetRow && recIsMouse)
+                                            rows[targetRow].BtnMouse.Text = txt;
+                                    }));
+                                    return (IntPtr)1;
+                                }
+                                else
+                                {
+                                    // Different button pressed during wait -> commit previous single click
+                                    int targetRow = recRowIndex;
+                                    MouseBtn prev = recWaitingSecondBtn.Value;
+                                    recWaitingSecondBtn = null;
+                                    BeginInvoke((Action)(() => CommitMouseRecording(targetRow, new[] { prev }, 1, 0)));
+                                    return (IntPtr)1;
+                                }
+                            }
+
                             recMouseDown.Add(btn);
                             if (!recMouseCaptured.Contains(btn) && recMouseCaptured.Count < 2)
                             {
                                 recMouseCaptured.Add(btn);
-                                string preview = KeyHelper.FormatMouseButtons(KeyHelper.NormalizeMouseButtons(recMouseCaptured));
+                                if (recMouseCaptured.Count == 1)
+                                {
+                                    recHoldWatch.Restart();
+                                    recHoldUiTimer.Start();
+                                }
+                                else
+                                {
+                                    // 2-button chord: stop long-press watch
+                                    recHoldWatch.Reset();
+                                    recHoldUiTimer.Stop();
+                                }
+
+                                string preview = KeyHelper.FormatMouseTrigger(KeyHelper.NormalizeMouseButtons(recMouseCaptured), 1, 0);
                                 int targetRow = recRowIndex;
                                 BeginInvoke((Action)(() =>
                                 {
@@ -423,9 +523,54 @@ namespace SideButtonsToRCtrl
                             bool hadBtn = recMouseDown.Remove(btn);
                             if (hadBtn && recMouseDown.Count == 0 && recMouseCaptured.Count > 0)
                             {
-                                var committed = KeyHelper.NormalizeMouseButtons(recMouseCaptured);
+                                recHoldUiTimer.Stop();
                                 int targetRow = recRowIndex;
-                                BeginInvoke((Action)(() => CommitMouseRecording(targetRow, committed)));
+
+                                // Confirmed double-click finished
+                                if (recConfirmedDouble)
+                                {
+                                    MouseBtn dblBtn = recMouseCaptured[0];
+                                    BeginInvoke((Action)(() => CommitMouseRecording(targetRow, new[] { dblBtn }, 2, 0)));
+                                    return (IntPtr)1;
+                                }
+
+                                // 2-button chord finished
+                                if (recMouseCaptured.Count == 2)
+                                {
+                                    var committed = KeyHelper.NormalizeMouseButtons(recMouseCaptured);
+                                    BeginInvoke((Action)(() => CommitMouseRecording(targetRow, committed, 1, 0)));
+                                    return (IntPtr)1;
+                                }
+
+                                // Single button released
+                                MouseBtn singleBtn = recMouseCaptured[0];
+
+                                // Reject Left alone immediately (no delay)
+                                if (singleBtn == MouseBtn.Left)
+                                {
+                                    BeginInvoke((Action)(() => CommitMouseRecording(targetRow, new[] { MouseBtn.Left }, 1, 0)));
+                                    return (IntPtr)1;
+                                }
+
+                                // Check if held long enough to be a Long-Press
+                                int holdMs = SnapHoldMs(recHoldWatch.ElapsedMilliseconds);
+                                recHoldWatch.Reset();
+                                if (holdMs > 0)
+                                {
+                                    BeginInvoke((Action)(() => CommitMouseRecording(targetRow, new[] { singleBtn }, 1, holdMs)));
+                                    return (IntPtr)1;
+                                }
+
+                                // Otherwise wait briefly to see if user taps a 2nd time for Double-Click
+                                recWaitingSecondBtn = singleBtn;
+                                recDoubleWaitTimer.Stop();
+                                recDoubleWaitTimer.Start();
+                                string waitTxt = KeyHelper.FormatMouseBtn(singleBtn) + " (再按一次录双击...)";
+                                BeginInvoke((Action)(() =>
+                                {
+                                    if (recRowIndex == targetRow && recIsMouse)
+                                        rows[targetRow].BtnMouse.Text = waitTxt;
+                                }));
                             }
                             return (IntPtr)1;
                         }
@@ -435,19 +580,32 @@ namespace SideButtonsToRCtrl
             return CallNextHookEx(msHookId, nCode, wParam, lParam);
         }
 
-        private void CommitMouseRecording(int rowIdx, MouseBtn[] btns)
+        private void CommitMouseRecording(int rowIdx, MouseBtn[] btns, int clickCount, int holdMs)
         {
             StopRecording(false);
             if (btns.Length == 1 && btns[0] == MouseBtn.Left)
             {
                 RefreshRow(rowIdx);
-                lblStatus.Text = "不能单独映射左键（可与右键或侧键组合）";
+                lblStatus.Text = "不能单独映射左键（可先按右键/侧键再按左键）";
                 lblStatus.ForeColor = Color.FromArgb(214, 48, 49);
                 return;
             }
-            config.Rules[rowIdx].Trigger = btns;
+
+            var rule = config.Rules[rowIdx];
+            bool wasEmpty = (rule.Trigger == null || rule.Trigger.Length == 0);
+            rule.Trigger = btns;
+            rule.ClickCount = (btns.Length == 1 && holdMs == 0 && clickCount == 2) ? 2 : 1;
+            rule.HoldMs = (btns.Length == 1 && holdMs > 0) ? holdMs : 0;
+
+            // Smart default mode when recording onto a fresh row:
+            // Double-click defaults to Tap (点击); 2-button chord defaults to Hold (按住)
+            if (wasEmpty && rule.IsDoubleClick)
+            {
+                rule.Action = ActionMode.Tap;
+            }
+
             RefreshRow(rowIdx);
-            SaveAndApply("映射 " + (rowIdx + 1) + " 鼠标触发已设为：" + KeyHelper.FormatMouseButtons(btns));
+            SaveAndApply("映射 " + (rowIdx + 1) + " 已设为：" + KeyHelper.FormatMouseTrigger(rule.Trigger, rule.ClickCount, rule.HoldMs));
         }
 
         // ==================== KEYBOARD RECORDING ====================
@@ -480,7 +638,6 @@ namespace SideButtonsToRCtrl
                 var kb = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
                 ushort vk = (ushort)kb.vkCode;
 
-                // During mouse recording, only listen for Esc to cancel
                 if (recIsMouse)
                 {
                     if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk == 0x1B)
@@ -496,7 +653,6 @@ namespace SideButtonsToRCtrl
                     return CallNextHookEx(kbHookId, nCode, wParam, lParam);
                 }
 
-                // Keyboard recording mode
                 if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
                 {
                     if (vk == 0x1B && recKbMods.Count == 0)
@@ -583,6 +739,11 @@ namespace SideButtonsToRCtrl
             recKbMods.Clear();
             recMouseDown.Clear();
             recMouseCaptured.Clear();
+            recWaitingSecondBtn = null;
+            recConfirmedDouble = false;
+            recHoldWatch.Reset();
+            recHoldUiTimer.Stop();
+            recDoubleWaitTimer.Stop();
 
             if (msHookId != IntPtr.Zero)
             {
@@ -628,6 +789,8 @@ namespace SideButtonsToRCtrl
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             StopRecording(true);
+            recHoldUiTimer.Dispose();
+            recDoubleWaitTimer.Dispose();
             base.OnFormClosing(e);
         }
     }

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Windows.Forms;
 
 namespace SideButtonsToRCtrl
 {
@@ -36,6 +37,9 @@ namespace SideButtonsToRCtrl
 
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
+
+        // Max interval between 1st click release and 2nd click press to count as double-click
+        private const int DoubleClickWindowMs = 280;
 
         private static readonly UIntPtr MAGIC_TAG = new UIntPtr(0x53425243);
 
@@ -122,6 +126,15 @@ namespace SideButtonsToRCtrl
         // Buttons that already participated in a fired rule during the current gesture
         private readonly HashSet<MouseBtn> consumedInGesture = new HashSet<MouseBtn>();
 
+        // Pending 1st click waiting for possible 2nd click (double-click detection)
+        private MouseBtn? pendingDblBtn = null;
+        private readonly System.Windows.Forms.Timer pendingDblTimer;
+
+        // Pending long-press detection for a single held button
+        private MouseBtn? pendingLongBtn = null;
+        private MappingRule pendingLongRule = null;
+        private readonly System.Windows.Forms.Timer pendingLongTimer;
+
         // Currently held rule (for ActionMode.Hold)
         private MappingRule holdingRule = null;
         private ushort[] heldKeys = null;
@@ -155,6 +168,13 @@ namespace SideButtonsToRCtrl
         public InputEngine(AppConfig initialConfig, SynchronizationContext sync)
         {
             uiSync = sync;
+
+            pendingDblTimer = new System.Windows.Forms.Timer { Interval = DoubleClickWindowMs };
+            pendingDblTimer.Tick += (s, e) => FlushPendingSingleTap();
+
+            pendingLongTimer = new System.Windows.Forms.Timer { Interval = 500 };
+            pendingLongTimer.Tick += (s, e) => OnLongPressElapsed();
+
             UpdateConfig(initialConfig);
             hookProc = HookCallback;
             InstallHook();
@@ -186,8 +206,69 @@ namespace SideButtonsToRCtrl
             }
         }
 
+        private void CancelPendingDoubleClick()
+        {
+            pendingDblTimer.Stop();
+            pendingDblBtn = null;
+        }
+
+        private void CancelPendingLongPress()
+        {
+            pendingLongTimer.Stop();
+            pendingLongBtn = null;
+            pendingLongRule = null;
+        }
+
+        private void OnLongPressElapsed()
+        {
+            pendingLongTimer.Stop();
+            var rule = pendingLongRule;
+            var btn = pendingLongBtn;
+            pendingLongRule = null;
+            pendingLongBtn = null;
+
+            if (rule == null || !btn.HasValue) return;
+            if (!enabled || suspendedForRecording) return;
+            if (!trackedDown.Contains(btn.Value) || consumedInGesture.Contains(btn.Value)) return;
+
+            consumedInGesture.Add(btn.Value);
+            FireRule(rule);
+        }
+
+        private void FlushPendingSingleTap()
+        {
+            pendingDblTimer.Stop();
+            if (!pendingDblBtn.HasValue) return;
+            MouseBtn btn = pendingDblBtn.Value;
+            pendingDblBtn = null;
+
+            var single = FindSingleRule(btn);
+            if (single != null)
+            {
+                FireSingleTapDeferred(single);
+            }
+            else
+            {
+                ReplayNativeClick(btn);
+            }
+        }
+
+        private void FireSingleTapDeferred(MappingRule single)
+        {
+            var copy = (ushort[])single.TargetKeys.Clone();
+            string label = KeyHelper.FormatKeys(copy);
+            uiSync.Post(_ =>
+            {
+                SendKeysDown(copy);
+                SendKeysUp(copy);
+            }, null);
+            NotifyState(true, true, label);
+        }
+
         public void ResetAndRelease()
         {
+            CancelPendingDoubleClick();
+            CancelPendingLongPress();
             bool wasHolding = holdingRule != null;
             if (holdingRule != null && heldKeys != null)
             {
@@ -211,12 +292,24 @@ namespace SideButtonsToRCtrl
 
         private MappingRule FindSingleRule(MouseBtn btn)
         {
-            return activeRules.FirstOrDefault(r => r.Trigger.Length == 1 && r.Trigger[0] == btn);
+            return activeRules.FirstOrDefault(r => r.Trigger.Length == 1 && r.Trigger[0] == btn && !r.IsDoubleClick && !r.IsLongPress);
+        }
+
+        private MappingRule FindDoubleRule(MouseBtn btn)
+        {
+            return activeRules.FirstOrDefault(r => r.IsDoubleClick && r.Trigger[0] == btn);
+        }
+
+        private MappingRule FindLongPressRule(MouseBtn btn)
+        {
+            return activeRules
+                .Where(r => r.IsLongPress && r.Trigger[0] == btn)
+                .OrderBy(r => r.HoldMs)
+                .FirstOrDefault();
         }
 
         private MappingRule FindMatchingChord(MouseBtn newlyPressed)
         {
-            // Match a 2-button rule where newlyPressed is in the trigger and the partner is already in trackedDown
             return activeRules.FirstOrDefault(r =>
                 r.Trigger.Length == 2 &&
                 r.Trigger.Contains(newlyPressed) &&
@@ -225,12 +318,14 @@ namespace SideButtonsToRCtrl
 
         private bool ShouldSwallowDown(MouseBtn btn)
         {
-            // Never swallow Left alone unless a chord partner is already held down
             if (btn == MouseBtn.Left)
             {
                 return FindMatchingChord(MouseBtn.Left) != null;
             }
-            return FindSingleRule(btn) != null || IsPartOfAnyChord(btn);
+            return FindSingleRule(btn) != null ||
+                   FindDoubleRule(btn) != null ||
+                   FindLongPressRule(btn) != null ||
+                   IsPartOfAnyChord(btn);
         }
 
         private void FireRule(MappingRule rule)
@@ -303,6 +398,8 @@ namespace SideButtonsToRCtrl
                             var chordRule = FindMatchingChord(wheelBtn);
                             if (chordRule != null)
                             {
+                                CancelPendingDoubleClick();
+                                CancelPendingLongPress();
                                 foreach (var b in chordRule.Trigger) if (b != wheelBtn) consumedInGesture.Add(b);
                                 FireRule(chordRule);
                                 return (IntPtr)1;
@@ -326,6 +423,11 @@ namespace SideButtonsToRCtrl
 
                     if (isDown)
                     {
+                        if (pendingDblBtn.HasValue && pendingDblBtn.Value != btn)
+                        {
+                            FlushPendingSingleTap();
+                        }
+
                         if (!ShouldSwallowDown(btn))
                         {
                             return CallNextHookEx(hookId, nCode, wParam, lParam);
@@ -337,13 +439,41 @@ namespace SideButtonsToRCtrl
                         var chord = FindMatchingChord(btn);
                         if (chord != null)
                         {
+                            CancelPendingDoubleClick();
+                            CancelPendingLongPress();
                             foreach (var b in chord.Trigger) consumedInGesture.Add(b);
                             FireRule(chord);
                             return (IntPtr)1;
                         }
 
-                        // Priority 2: If NOT part of any chord, fire 1-button rule immediately
-                        if (!IsPartOfAnyChord(btn))
+                        // Priority 2: Check 2nd click of a double-click rule
+                        if (pendingDblBtn.HasValue && pendingDblBtn.Value == btn)
+                        {
+                            CancelPendingDoubleClick();
+                            CancelPendingLongPress();
+                            var dblRule = FindDoubleRule(btn);
+                            if (dblRule != null)
+                            {
+                                consumedInGesture.Add(btn);
+                                FireRule(dblRule);
+                                return (IntPtr)1;
+                            }
+                        }
+
+                        // Priority 3: Start long-press timer if this button has a long-press rule
+                        var longRule = FindLongPressRule(btn);
+                        if (longRule != null)
+                        {
+                            CancelPendingLongPress();
+                            pendingLongBtn = btn;
+                            pendingLongRule = longRule;
+                            pendingLongTimer.Interval = Math.Max(300, longRule.HoldMs);
+                            pendingLongTimer.Start();
+                            return (IntPtr)1;
+                        }
+
+                        // Priority 4: If NOT part of chord, double-click, or long-press, fire 1-button rule immediately
+                        if (!IsPartOfAnyChord(btn) && FindDoubleRule(btn) == null)
                         {
                             var single = FindSingleRule(btn);
                             if (single != null)
@@ -352,7 +482,6 @@ namespace SideButtonsToRCtrl
                                 FireRule(single);
                             }
                         }
-                        // Otherwise defer until partner button arrives or this button releases
                         return (IntPtr)1;
                     }
                     else
@@ -363,6 +492,12 @@ namespace SideButtonsToRCtrl
                         }
 
                         trackedDown.Remove(btn);
+
+                        // Cancel pending long-press if released before threshold
+                        if (pendingLongBtn.HasValue && pendingLongBtn.Value == btn)
+                        {
+                            CancelPendingLongPress();
+                        }
 
                         // If holding a rule, release when ALL buttons in that rule are released
                         if (holdingRule != null && holdingRule.Trigger.Contains(btn))
@@ -376,26 +511,27 @@ namespace SideButtonsToRCtrl
                             return (IntPtr)1;
                         }
 
-                        // If this button wasn't consumed by a chord, fire its 1-button rule (if any) or replay native click
+                        // If not consumed by chord / double-click / long-press
                         if (!consumedInGesture.Contains(btn))
                         {
-                            var single = FindSingleRule(btn);
-                            if (single != null)
+                            if (FindDoubleRule(btn) != null && trackedDown.Count == 0)
                             {
-                                // Deferred single rule: send tap
-                                var copy = (ushort[])single.TargetKeys.Clone();
-                                string label = KeyHelper.FormatKeys(copy);
-                                uiSync.Post(_ =>
-                                {
-                                    SendKeysDown(copy);
-                                    SendKeysUp(copy);
-                                }, null);
-                                NotifyState(true, true, label);
+                                pendingDblBtn = btn;
+                                pendingDblTimer.Stop();
+                                pendingDblTimer.Start();
                             }
                             else
                             {
-                                MouseBtn replayBtn = btn;
-                                uiSync.Post(_ => ReplayNativeClick(replayBtn), null);
+                                var single = FindSingleRule(btn);
+                                if (single != null)
+                                {
+                                    FireSingleTapDeferred(single);
+                                }
+                                else
+                                {
+                                    MouseBtn replayBtn = btn;
+                                    uiSync.Post(_ => ReplayNativeClick(replayBtn), null);
+                                }
                             }
                         }
 
@@ -490,6 +626,8 @@ namespace SideButtonsToRCtrl
         public void Dispose()
         {
             ResetAndRelease();
+            pendingDblTimer.Dispose();
+            pendingLongTimer.Dispose();
             UninstallHook();
         }
     }
