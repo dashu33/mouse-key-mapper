@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -106,7 +107,7 @@ namespace SideButtonsToRCtrl
             var uiSync = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
 
             engine = new InputEngine(config, uiSync);
-            engine.ActiveStateChanged += OnEngineStateChanged;
+            engine.OverlayUpdated += OnOverlayUpdated;
 
             overlay = new OverlayForm();
 
@@ -114,12 +115,12 @@ namespace SideButtonsToRCtrl
             pulseTimer.Tick += (s, e) =>
             {
                 pulseTimer.Stop();
-                if (!engine.IsHolding)
+                if (!engine.IsHolding && !engine.IsCharging)
                 {
                     visualActive = false;
                     overlay.HideStatus();
                     UpdateTrayVisual();
-                    UpdateSettingsLiveStatus(false, false, "");
+                    UpdateSettingsLiveStatus(OverlayStage.Hidden, "", 0, 0);
                 }
             };
 
@@ -141,6 +142,7 @@ namespace SideButtonsToRCtrl
                 engine.Enabled = enabledItem.Checked;
                 if (!engine.Enabled)
                 {
+                    pulseTimer.Stop();
                     visualActive = false;
                     overlay.HideStatus();
                 }
@@ -193,42 +195,51 @@ namespace SideButtonsToRCtrl
             }
         }
 
-        private void OnEngineStateChanged(bool active, bool isTogglePulse, string keyLabel)
+        private void OnOverlayUpdated(OverlayStage stage, string keyLabel, double elapsedSec, double thresholdSec)
         {
             pulseTimer.Stop();
-            visualActive = active;
 
-            if (active)
+            if (stage == OverlayStage.Hidden)
             {
-                if (config.ShowOverlay)
-                {
-                    string prefix = isTogglePulse ? "已触发 · " : "按住中 · ";
-                    overlay.ShowStatus(prefix + keyLabel);
-                }
-                if (isTogglePulse) pulseTimer.Start();
+                visualActive = false;
+                overlay.HideStatus();
             }
             else
             {
-                overlay.HideStatus();
+                visualActive = (stage == OverlayStage.Holding || stage == OverlayStage.Triggered);
+                if (config.ShowOverlay)
+                {
+                    overlay.UpdateOverlay(stage, keyLabel, elapsedSec, thresholdSec);
+                }
+                if (stage == OverlayStage.Triggered)
+                {
+                    pulseTimer.Start();
+                }
             }
 
             UpdateTrayVisual();
-            UpdateSettingsLiveStatus(active, isTogglePulse, keyLabel);
+            UpdateSettingsLiveStatus(stage, keyLabel, elapsedSec, thresholdSec);
         }
 
-        private void UpdateSettingsLiveStatus(bool active, bool isTogglePulse, string keyLabel)
+        private void UpdateSettingsLiveStatus(OverlayStage stage, string keyLabel, double elapsedSec, double thresholdSec)
         {
             if (settingsForm == null || settingsForm.IsDisposed) return;
-            if (active)
+            if (stage == OverlayStage.Charging)
             {
-                string msg = isTogglePulse
-                    ? ("已发送：" + keyLabel)
-                    : ("按住中：" + keyLabel);
-                settingsForm.SetLiveStatus(msg, true);
+                double remain = Math.Max(0.0, thresholdSec - elapsedSec);
+                settingsForm.SetLiveStatus("再按 " + remain.ToString("0.0", CultureInfo.InvariantCulture) + "s → 按下 " + keyLabel, false);
+            }
+            else if (stage == OverlayStage.Holding)
+            {
+                settingsForm.SetLiveStatus("已按住 " + elapsedSec.ToString("0.0", CultureInfo.InvariantCulture) + "s · 正在按下 " + keyLabel, true);
+            }
+            else if (stage == OverlayStage.Triggered)
+            {
+                settingsForm.SetLiveStatus("已按下 " + keyLabel, true);
             }
             else
             {
-                settingsForm.SetLiveStatus("点击任意格子直接按键录入 · 改完自动保存", false);
+                settingsForm.SetLiveStatus("点击格子直接按鼠标/键盘录入 · 自动保存", false);
             }
         }
 

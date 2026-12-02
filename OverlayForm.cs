@@ -1,11 +1,20 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace SideButtonsToRCtrl
 {
+    public enum OverlayStage
+    {
+        Hidden = 0,
+        Charging = 1,
+        Holding = 2,
+        Triggered = 3
+    }
+
     public class OverlayForm : Form
     {
         private const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -17,7 +26,11 @@ namespace SideButtonsToRCtrl
         [DllImport("user32.dll")]
         private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
-        private string displayText = "语音输入中 · Right Ctrl";
+        private OverlayStage stage = OverlayStage.Hidden;
+        private string displayText = "";
+        private string lastSizedKey = "";
+        private double progress = 0.0;
+        private bool isShown = false;
 
         public OverlayForm()
         {
@@ -28,8 +41,8 @@ namespace SideButtonsToRCtrl
             DoubleBuffered = true;
             BackColor = Color.Magenta;
             TransparencyKey = Color.Magenta;
-            Opacity = 0.92;
-            Size = new Size(250, 42);
+            Opacity = 0.94;
+            Size = new Size(300, 44);
             PositionWindow();
         }
 
@@ -56,55 +69,124 @@ namespace SideButtonsToRCtrl
             Location = new Point(x, y);
         }
 
-        public void ShowStatus(string text)
+        public void UpdateOverlay(OverlayStage newStage, string keyLabel, double elapsedSec, double thresholdSec)
         {
-            displayText = text;
-            using (var g = CreateGraphics())
-            using (var font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold))
+            if (newStage == OverlayStage.Hidden)
             {
-                var sz = g.MeasureString(displayText, font);
-                int w = Math.Max(180, (int)Math.Ceiling(sz.Width) + 52);
-                Size = new Size(w, 40);
+                HideStatus();
+                return;
             }
-            PositionWindow();
+
+            stage = newStage;
+            string elapsedStr = elapsedSec.ToString("0.0", CultureInfo.InvariantCulture) + "s";
+
+            if (newStage == OverlayStage.Charging)
+            {
+                double remain = Math.Max(0.0, thresholdSec - elapsedSec);
+                string remainStr = remain.ToString("0.0", CultureInfo.InvariantCulture) + "s";
+                displayText = "再按 " + remainStr + " → 按下 " + keyLabel;
+                progress = thresholdSec > 0 ? Math.Min(1.0, Math.Max(0.0, elapsedSec / thresholdSec)) : 0.0;
+            }
+            else if (newStage == OverlayStage.Holding)
+            {
+                displayText = "已按住 " + elapsedStr + " · 正在按下 " + keyLabel;
+                progress = 1.0;
+            }
+            else // Triggered
+            {
+                displayText = "已按下 " + keyLabel;
+                progress = 1.0;
+            }
+
+            // Only recalculate width when keyLabel changes (prevents flicker during 25ms ticks)
+            if (lastSizedKey != keyLabel)
+            {
+                lastSizedKey = keyLabel;
+                string sample = "已按住 99.9s · 正在按下 " + keyLabel;
+                using (var g = CreateGraphics())
+                using (var font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold))
+                {
+                    var sz = g.MeasureString(sample, font);
+                    int w = Math.Max(230, (int)Math.Ceiling(sz.Width) + 52);
+                    Size = new Size(w, 46);
+                }
+                PositionWindow();
+            }
+
+            if (!isShown)
+            {
+                PositionWindow();
+                ShowWindow(Handle, SW_SHOWNOACTIVATE);
+                isShown = true;
+            }
             Invalidate();
-            ShowWindow(Handle, SW_SHOWNOACTIVATE);
         }
 
         public void HideStatus()
         {
-            if (IsHandleCreated)
+            stage = OverlayStage.Hidden;
+            if (isShown && IsHandleCreated)
             {
                 ShowWindow(Handle, SW_HIDE);
             }
+            isShown = false;
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            if (stage == OverlayStage.Hidden) return;
+
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
+            Color accent;
+            if (stage == OverlayStage.Charging)
+                accent = Color.FromArgb(52, 152, 219);   // Blue while charging timer
+            else if (stage == OverlayStage.Holding)
+                accent = Color.FromArgb(231, 76, 60);    // Red while actively holding key
+            else
+                accent = Color.FromArgb(46, 204, 113);   // Green when triggered
+
             var rect = new Rectangle(1, 1, Width - 3, Height - 3);
-            using (var path = CreateRoundedRect(rect, rect.Height / 2))
-            using (var bgBrush = new SolidBrush(Color.FromArgb(32, 34, 38)))
-            using (var borderPen = new Pen(Color.FromArgb(231, 76, 60), 1.8f))
+            using (var path = CreateRoundedRect(rect, 18))
+            using (var bgBrush = new SolidBrush(Color.FromArgb(30, 33, 38)))
+            using (var borderPen = new Pen(accent, 1.8f))
             {
                 g.FillPath(bgBrush, path);
                 g.DrawPath(borderPen, path);
             }
 
-            // Glowing red dot
-            using (var dotBrush = new SolidBrush(Color.FromArgb(235, 77, 75)))
+            // Status dot
+            using (var dotBrush = new SolidBrush(accent))
             {
-                g.FillEllipse(dotBrush, 16, (Height - 12) / 2, 12, 12);
+                g.FillEllipse(dotBrush, 16, 13, 12, 12);
             }
 
+            // Main text
             using (var font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold))
             using (var textBrush = new SolidBrush(Color.White))
             {
                 var sf = new StringFormat { LineAlignment = StringAlignment.Center };
-                g.DrawString(displayText, font, textBrush, new RectangleF(36, 0, Width - 44, Height), sf);
+                g.DrawString(displayText, font, textBrush, new RectangleF(35, 3, Width - 45, 31), sf);
+            }
+
+            // Bottom progress track & fill
+            int barX = 18;
+            int barY = Height - 8;
+            int barW = Width - 36;
+            int barH = 3;
+            using (var trackBrush = new SolidBrush(Color.FromArgb(60, 66, 76)))
+            {
+                g.FillRectangle(trackBrush, barX, barY, barW, barH);
+            }
+            int fillW = (int)Math.Round(barW * progress);
+            if (fillW > 0)
+            {
+                using (var fillBrush = new SolidBrush(accent))
+                {
+                    g.FillRectangle(fillBrush, barX, barY, fillW, barH);
+                }
             }
         }
 

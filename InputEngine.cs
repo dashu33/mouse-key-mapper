@@ -38,8 +38,10 @@ namespace SideButtonsToRCtrl
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
 
-        // Max interval between 1st click release and 2nd click press to count as double-click
+        // Max interval between 1st click release and 2nd click press for double-click
         private const int DoubleClickWindowMs = 280;
+        // Realistic key press duration for Tap mode so voice apps never drop 0ms synthetic taps
+        private const int TapHoldDurationMs = 50;
 
         private static readonly UIntPtr MAGIC_TAG = new UIntPtr(0x53425243);
 
@@ -130,17 +132,18 @@ namespace SideButtonsToRCtrl
         private MouseBtn? pendingDblBtn = null;
         private readonly System.Windows.Forms.Timer pendingDblTimer;
 
-        // Pending long-press detection for a single held button
+        // Live 25ms tick timer + Stopwatches for accurate long-press & live hold display
+        private readonly System.Windows.Forms.Timer liveTickTimer;
         private MouseBtn? pendingLongBtn = null;
         private MappingRule pendingLongRule = null;
-        private readonly System.Windows.Forms.Timer pendingLongTimer;
+        private readonly Stopwatch activeWatch = new Stopwatch();
 
         // Currently held rule (for ActionMode.Hold)
         private MappingRule holdingRule = null;
         private ushort[] heldKeys = null;
 
-        // (active, isTogglePulse, label)
-        public event Action<bool, bool, string> ActiveStateChanged;
+        // (stage, keyLabel, elapsedSec, thresholdSec)
+        public event Action<OverlayStage, string, double, double> OverlayUpdated;
 
         public bool Enabled
         {
@@ -164,6 +167,7 @@ namespace SideButtonsToRCtrl
         }
 
         public bool IsHolding { get { return holdingRule != null; } }
+        public bool IsCharging { get { return pendingLongRule != null; } }
 
         public InputEngine(AppConfig initialConfig, SynchronizationContext sync)
         {
@@ -172,8 +176,8 @@ namespace SideButtonsToRCtrl
             pendingDblTimer = new System.Windows.Forms.Timer { Interval = DoubleClickWindowMs };
             pendingDblTimer.Tick += (s, e) => FlushPendingSingleTap();
 
-            pendingLongTimer = new System.Windows.Forms.Timer { Interval = 500 };
-            pendingLongTimer.Tick += (s, e) => OnLongPressElapsed();
+            liveTickTimer = new System.Windows.Forms.Timer { Interval = 25 };
+            liveTickTimer.Tick += OnLiveTick;
 
             UpdateConfig(initialConfig);
             hookProc = HookCallback;
@@ -212,27 +216,71 @@ namespace SideButtonsToRCtrl
             pendingDblBtn = null;
         }
 
-        private void CancelPendingLongPress()
+        private void CancelPendingLongPress(bool hideOverlay)
         {
-            pendingLongTimer.Stop();
+            bool wasCharging = pendingLongRule != null;
             pendingLongBtn = null;
             pendingLongRule = null;
+            if (holdingRule == null)
+            {
+                liveTickTimer.Stop();
+                activeWatch.Reset();
+            }
+            if (wasCharging && hideOverlay && holdingRule == null)
+            {
+                EmitOverlay(OverlayStage.Hidden, "", 0, 0);
+            }
         }
 
-        private void OnLongPressElapsed()
+        private void OnLiveTick(object sender, EventArgs e)
         {
-            pendingLongTimer.Stop();
-            var rule = pendingLongRule;
-            var btn = pendingLongBtn;
-            pendingLongRule = null;
-            pendingLongBtn = null;
+            if (!enabled || suspendedForRecording)
+            {
+                liveTickTimer.Stop();
+                return;
+            }
 
-            if (rule == null || !btn.HasValue) return;
-            if (!enabled || suspendedForRecording) return;
-            if (!trackedDown.Contains(btn.Value) || consumedInGesture.Contains(btn.Value)) return;
+            // Case 1: Charging a long-press rule
+            if (pendingLongRule != null && pendingLongBtn.HasValue)
+            {
+                MouseBtn btn = pendingLongBtn.Value;
+                MappingRule rule = pendingLongRule;
+                if (!trackedDown.Contains(btn) || consumedInGesture.Contains(btn))
+                {
+                    CancelPendingLongPress(true);
+                    return;
+                }
 
-            consumedInGesture.Add(btn.Value);
-            FireRule(rule);
+                long elapsedMs = activeWatch.ElapsedMilliseconds;
+                double elapsedSec = elapsedMs / 1000.0;
+                double thresholdSec = rule.HoldMs / 1000.0;
+                string label = KeyHelper.FormatKeys(rule.TargetKeys);
+
+                if (elapsedMs >= rule.HoldMs)
+                {
+                    // Threshold reached! Trigger the long-press rule immediately
+                    pendingLongBtn = null;
+                    pendingLongRule = null;
+                    consumedInGesture.Add(btn);
+                    FireRule(rule, elapsedSec);
+                }
+                else
+                {
+                    EmitOverlay(OverlayStage.Charging, label, elapsedSec, thresholdSec);
+                }
+                return;
+            }
+
+            // Case 2: Actively holding a mapped key (ActionMode.Hold)
+            if (holdingRule != null)
+            {
+                double elapsedSec = activeWatch.ElapsedMilliseconds / 1000.0;
+                string label = KeyHelper.FormatKeys(holdingRule.TargetKeys);
+                EmitOverlay(OverlayStage.Holding, label, elapsedSec, 0);
+                return;
+            }
+
+            liveTickTimer.Stop();
         }
 
         private void FlushPendingSingleTap()
@@ -245,7 +293,7 @@ namespace SideButtonsToRCtrl
             var single = FindSingleRule(btn);
             if (single != null)
             {
-                FireSingleTapDeferred(single);
+                FireTapRule(single, 0.0);
             }
             else
             {
@@ -253,22 +301,10 @@ namespace SideButtonsToRCtrl
             }
         }
 
-        private void FireSingleTapDeferred(MappingRule single)
-        {
-            var copy = (ushort[])single.TargetKeys.Clone();
-            string label = KeyHelper.FormatKeys(copy);
-            uiSync.Post(_ =>
-            {
-                SendKeysDown(copy);
-                SendKeysUp(copy);
-            }, null);
-            NotifyState(true, true, label);
-        }
-
         public void ResetAndRelease()
         {
             CancelPendingDoubleClick();
-            CancelPendingLongPress();
+            CancelPendingLongPress(false);
             bool wasHolding = holdingRule != null;
             if (holdingRule != null && heldKeys != null)
             {
@@ -276,12 +312,14 @@ namespace SideButtonsToRCtrl
             }
             holdingRule = null;
             heldKeys = null;
+            liveTickTimer.Stop();
+            activeWatch.Reset();
             trackedDown.Clear();
             consumedInGesture.Clear();
 
-            if (wasHolding)
+            if (wasHolding || true)
             {
-                NotifyState(false, false, "");
+                EmitOverlay(OverlayStage.Hidden, "", 0, 0);
             }
         }
 
@@ -328,7 +366,7 @@ namespace SideButtonsToRCtrl
                    IsPartOfAnyChord(btn);
         }
 
-        private void FireRule(MappingRule rule)
+        private void FireRule(MappingRule rule, double initialElapsedSec)
         {
             string label = KeyHelper.FormatKeys(rule.TargetKeys);
             if (rule.Action == ActionMode.Hold && !rule.HasWheel)
@@ -337,18 +375,41 @@ namespace SideButtonsToRCtrl
                 holdingRule = rule;
                 heldKeys = (ushort[])rule.TargetKeys.Clone();
                 SendKeysDown(heldKeys);
-                NotifyState(true, false, label);
+
+                if (!activeWatch.IsRunning) activeWatch.Restart();
+                liveTickTimer.Start();
+                EmitOverlay(OverlayStage.Holding, label, activeWatch.ElapsedMilliseconds / 1000.0, 0);
             }
             else
             {
-                var copy = (ushort[])rule.TargetKeys.Clone();
-                uiSync.Post(_ =>
-                {
-                    SendKeysDown(copy);
-                    SendKeysUp(copy);
-                }, null);
-                NotifyState(true, true, label);
+                liveTickTimer.Stop();
+                activeWatch.Reset();
+                FireTapRule(rule, initialElapsedSec);
             }
+        }
+
+        private void FireTapRule(MappingRule rule, double elapsedSec)
+        {
+            var copy = (ushort[])rule.TargetKeys.Clone();
+            string label = KeyHelper.FormatKeys(copy);
+            EmitOverlay(OverlayStage.Triggered, label, elapsedSec, 0);
+            SendTapWithDuration(copy, TapHoldDurationMs);
+        }
+
+        private void SendTapWithDuration(ushort[] keys, int durationMs)
+        {
+            uiSync.Post(_ =>
+            {
+                SendKeysDown(keys);
+                var upTimer = new System.Windows.Forms.Timer { Interval = Math.Max(20, durationMs) };
+                upTimer.Tick += (s, e) =>
+                {
+                    upTimer.Stop();
+                    upTimer.Dispose();
+                    SendKeysUp(keys);
+                };
+                upTimer.Start();
+            }, null);
         }
 
         private void ReleaseHoldingRule()
@@ -358,17 +419,19 @@ namespace SideButtonsToRCtrl
                 var keys = heldKeys;
                 holdingRule = null;
                 heldKeys = null;
+                liveTickTimer.Stop();
+                activeWatch.Reset();
                 if (keys != null) SendKeysUp(keys);
-                NotifyState(false, false, "");
+                EmitOverlay(OverlayStage.Hidden, "", 0, 0);
             }
         }
 
-        private void NotifyState(bool active, bool isTogglePulse, string label)
+        private void EmitOverlay(OverlayStage stage, string keyLabel, double elapsedSec, double thresholdSec)
         {
-            var handler = ActiveStateChanged;
+            var handler = OverlayUpdated;
             if (handler != null)
             {
-                uiSync.Post(_ => handler(active, isTogglePulse, label), null);
+                uiSync.Post(_ => handler(stage, keyLabel, elapsedSec, thresholdSec), null);
             }
         }
 
@@ -399,15 +462,15 @@ namespace SideButtonsToRCtrl
                             if (chordRule != null)
                             {
                                 CancelPendingDoubleClick();
-                                CancelPendingLongPress();
+                                CancelPendingLongPress(false);
                                 foreach (var b in chordRule.Trigger) if (b != wheelBtn) consumedInGesture.Add(b);
-                                FireRule(chordRule);
+                                FireRule(chordRule, 0.0);
                                 return (IntPtr)1;
                             }
                             var singleWheel = FindSingleRule(wheelBtn);
                             if (singleWheel != null)
                             {
-                                FireRule(singleWheel);
+                                FireRule(singleWheel, 0.0);
                                 return (IntPtr)1;
                             }
                         }
@@ -433,6 +496,14 @@ namespace SideButtonsToRCtrl
                             return CallNextHookEx(hookId, nCode, wParam, lParam);
                         }
 
+                        // Ignore duplicate DOWN bounce if already physically tracked down
+                        if (trackedDown.Contains(btn))
+                        {
+                            return (IntPtr)1;
+                        }
+
+                        // Fresh press of btn: ensure no stale consumed state lingers
+                        consumedInGesture.Remove(btn);
                         trackedDown.Add(btn);
 
                         // Priority 1: Check 2-button chord match
@@ -440,9 +511,10 @@ namespace SideButtonsToRCtrl
                         if (chord != null)
                         {
                             CancelPendingDoubleClick();
-                            CancelPendingLongPress();
+                            CancelPendingLongPress(false);
                             foreach (var b in chord.Trigger) consumedInGesture.Add(b);
-                            FireRule(chord);
+                            activeWatch.Restart();
+                            FireRule(chord, 0.0);
                             return (IntPtr)1;
                         }
 
@@ -450,25 +522,32 @@ namespace SideButtonsToRCtrl
                         if (pendingDblBtn.HasValue && pendingDblBtn.Value == btn)
                         {
                             CancelPendingDoubleClick();
-                            CancelPendingLongPress();
+                            CancelPendingLongPress(false);
                             var dblRule = FindDoubleRule(btn);
                             if (dblRule != null)
                             {
                                 consumedInGesture.Add(btn);
-                                FireRule(dblRule);
+                                activeWatch.Restart();
+                                FireRule(dblRule, 0.0);
                                 return (IntPtr)1;
                             }
                         }
 
-                        // Priority 3: Start long-press timer if this button has a long-press rule
+                        // Priority 3: Start live long-press countdown immediately if this button has a long-press rule
                         var longRule = FindLongPressRule(btn);
                         if (longRule != null)
                         {
-                            CancelPendingLongPress();
+                            CancelPendingLongPress(false);
                             pendingLongBtn = btn;
                             pendingLongRule = longRule;
-                            pendingLongTimer.Interval = Math.Max(300, longRule.HoldMs);
-                            pendingLongTimer.Start();
+                            activeWatch.Restart();
+                            liveTickTimer.Start();
+                            EmitOverlay(
+                                OverlayStage.Charging,
+                                KeyHelper.FormatKeys(longRule.TargetKeys),
+                                0.0,
+                                longRule.HoldMs / 1000.0
+                            );
                             return (IntPtr)1;
                         }
 
@@ -479,7 +558,8 @@ namespace SideButtonsToRCtrl
                             if (single != null)
                             {
                                 consumedInGesture.Add(btn);
-                                FireRule(single);
+                                activeWatch.Restart();
+                                FireRule(single, 0.0);
                             }
                         }
                         return (IntPtr)1;
@@ -496,7 +576,7 @@ namespace SideButtonsToRCtrl
                         // Cancel pending long-press if released before threshold
                         if (pendingLongBtn.HasValue && pendingLongBtn.Value == btn)
                         {
-                            CancelPendingLongPress();
+                            CancelPendingLongPress(true);
                         }
 
                         // If holding a rule, release when ALL buttons in that rule are released
@@ -525,7 +605,7 @@ namespace SideButtonsToRCtrl
                                 var single = FindSingleRule(btn);
                                 if (single != null)
                                 {
-                                    FireSingleTapDeferred(single);
+                                    FireTapRule(single, 0.0);
                                 }
                                 else
                                 {
@@ -627,7 +707,7 @@ namespace SideButtonsToRCtrl
         {
             ResetAndRelease();
             pendingDblTimer.Dispose();
-            pendingLongTimer.Dispose();
+            liveTickTimer.Dispose();
             UninstallHook();
         }
     }
