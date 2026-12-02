@@ -65,7 +65,9 @@ namespace SideButtonsToRCtrl
         {
             var area = Screen.PrimaryScreen.WorkingArea;
             int x = area.Left + (area.Width - Width) / 2;
-            int y = area.Bottom - Height - 28;
+            // Raised by 1.5x overlay height to stay clear of WeChat Input Method floating bar
+            int bottomMargin = 28 + (int)Math.Round(Height * 1.5);
+            int y = area.Bottom - Height - bottomMargin;
             Location = new Point(x, y);
         }
 

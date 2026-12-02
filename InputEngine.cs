@@ -40,8 +40,10 @@ namespace SideButtonsToRCtrl
 
         // Max interval between 1st click release and 2nd click press for double-click
         private const int DoubleClickWindowMs = 280;
-        // Realistic key press duration for Tap mode so voice apps never drop 0ms synthetic taps
-        private const int TapHoldDurationMs = 50;
+        // Realistic human key press duration for Tap mode so IMEs (e.g. WeType) reliably catch rapid toggles
+        private const int TapHoldDurationMs = 90;
+        // Microswitch bounce guard (ms)
+        private const int SwitchBounceGuardMs = 25;
 
         private static readonly UIntPtr MAGIC_TAG = new UIntPtr(0x53425243);
 
@@ -125,6 +127,8 @@ namespace SideButtonsToRCtrl
 
         // Swallowed physical buttons currently held down
         private readonly HashSet<MouseBtn> trackedDown = new HashSet<MouseBtn>();
+        // Last physical DOWN timestamp per button (for microswitch bounce filtering without trapping stale UP)
+        private readonly Dictionary<MouseBtn, int> lastDownTick = new Dictionary<MouseBtn, int>();
         // Buttons that already participated in a fired rule during the current gesture
         private readonly HashSet<MouseBtn> consumedInGesture = new HashSet<MouseBtn>();
 
@@ -496,11 +500,21 @@ namespace SideButtonsToRCtrl
                             return CallNextHookEx(hookId, nCode, wParam, lParam);
                         }
 
-                        // Ignore duplicate DOWN bounce if already physically tracked down
+                        // Only ignore hardware bounce within 25ms; if older, recover cleanly from any missed UP event
+                        int nowTick = Environment.TickCount;
+                        int prevTick;
                         if (trackedDown.Contains(btn))
                         {
-                            return (IntPtr)1;
+                            if (lastDownTick.TryGetValue(btn, out prevTick) && unchecked(nowTick - prevTick) < SwitchBounceGuardMs)
+                            {
+                                return (IntPtr)1;
+                            }
+                            // Stale DOWN state (previous UP was missed): recover cleanly for this new press
+                            if (pendingLongBtn.HasValue && pendingLongBtn.Value == btn) CancelPendingLongPress(false);
+                            if (holdingRule != null && holdingRule.Trigger.Contains(btn)) ReleaseHoldingRule();
+                            trackedDown.Remove(btn);
                         }
+                        lastDownTick[btn] = nowTick;
 
                         // Fresh press of btn: ensure no stale consumed state lingers
                         consumedInGesture.Remove(btn);
@@ -659,7 +673,7 @@ namespace SideButtonsToRCtrl
                     wVk = vk,
                     wScan = (ushort)MapVirtualKey(vk, 0),
                     dwFlags = KeyHelper.IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0,
-                    dwExtraInfo = MAGIC_TAG
+                    dwExtraInfo = UIntPtr.Zero
                 };
             }
             SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
@@ -678,7 +692,7 @@ namespace SideButtonsToRCtrl
                     wVk = vk,
                     wScan = (ushort)MapVirtualKey(vk, 0),
                     dwFlags = KEYEVENTF_KEYUP | (KeyHelper.IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0),
-                    dwExtraInfo = MAGIC_TAG
+                    dwExtraInfo = UIntPtr.Zero
                 };
             }
             SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
